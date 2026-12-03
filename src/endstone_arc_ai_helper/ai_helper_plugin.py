@@ -507,6 +507,20 @@ class ARCAIHelperPlugin(Plugin):
                 text = self._tool_stock_leaderboard(payload)
             elif name in ("stock_quote", "stock_price", "stock"):
                 text = self._tool_stock_quote(payload)
+            elif name in ("stock_buy", "buy_stock", "stock_purchase"):
+                # yfinance / sqlite 可在工作线程执行，避免阻塞主线程
+                text = self._tool_stock_trade(payload, "buy")
+            elif name in ("stock_sell", "sell_stock", "stock_dump"):
+                text = self._tool_stock_trade(payload, "sell")
+            elif name in ("stock_portfolio", "stock_holdings", "my_stocks", "stock_balance"):
+                text = self._tool_stock_portfolio(payload)
+            elif name in ("stock_trial_claim", "trial_claim", "claim_trial_fund", "stock_open_account", "open_stock_account"):
+                # yfinance / sqlite 可在工作线程执行，避免阻塞主线程
+                text = self._tool_stock_trial_claim(payload)
+            elif name in ("stock_withdraw", "withdraw_profit"):
+                text = self._tool_stock_withdraw(payload)
+            elif name in ("stock_balances", "all_stock_balances", "stock_balance_all"):
+                text = self._tool_stock_balances(payload)
             elif name in ("player_ip", "player_locale", "player_geo", "geo_locale", "locale", "geo"):
                 text = self._run_on_server_thread(lambda: self._tool_player_ip(payload))
             elif name in ("devotion_status", "devotion"):
@@ -934,6 +948,201 @@ class ARCAIHelperPlugin(Plugin):
             return "股票代码为空"
         period = str(payload.get("period") or payload.get("range") or "day").strip()
         return str(api(symbol, period) or "（无行情数据）")
+
+    def _resolve_caller_xuid_for_stock(self, payload: Dict[str, Any]):
+        """锁定股票交易调用者身份：优先可信 caller_xuid，否则用 caller_player_name 离线解析。
+
+        可信来源（按序）：hub/MCP 顶层 caller_xuid → AstrBot 注入钩子的
+        `_mcp_caller_xuid`（QQ 绑定表直出）→ `_mcp_caller_player_name` 离线解析。
+        """
+        xuid = str(
+            payload.get("caller_xuid")
+            or payload.get("caller_player_xuid")
+            or payload.get("_mcp_caller_xuid")
+            or ""
+        ).strip()
+        if xuid:
+            return xuid, ""
+        caller_name = str(
+            payload.get("caller_player_name")
+            or payload.get("bound_player_name")
+            or payload.get("_mcp_caller_player_name")
+            or ""
+        ).strip()
+        if not caller_name:
+            return None, (
+                "无法确认你的身份：请先在群内完成 QQ 与游戏账号的绑定后再交易"
+            )
+        core = self._get_arc_core_plugin()
+        if core is not None:
+            resolver = getattr(core, "get_player_xuid_by_name", None)
+            if callable(resolver):
+                try:
+                    xuid = str(resolver(caller_name) or "").strip()
+                except Exception:
+                    xuid = ""
+        if not xuid:
+            for p in getattr(self.server, "online_players", None) or []:
+                if str(getattr(p, "name", "")).strip().lower() == caller_name.lower():
+                    xuid = str(getattr(p, "xuid", "") or "").strip()
+                    break
+        if not xuid:
+            return None, f"无法解析 {caller_name} 的 xuid，请确认账号已绑定"
+        return xuid, ""
+
+    def _tool_stock_trade(self, payload: Dict[str, Any], action: str) -> str:
+        """QQ 群股票买卖：身份锁死为调用者自己的绑定账号，不接受任何他人身份参数。"""
+        xuid, err = self._resolve_caller_xuid_for_stock(payload)
+        if xuid is None:
+            return err
+        stock = self._get_stock_plugin()
+        if stock is None:
+            return "本服未安装股票插件 up_and_down"
+        symbol = str(
+            payload.get("symbol")
+            or payload.get("stock")
+            or payload.get("stock_name")
+            or payload.get("ticker")
+            or ""
+        ).strip()
+        if not symbol:
+            return "请提供股票代码（例如 NIO、TSLA）"
+        # 仓位语义：all=全仓/清仓，half=半仓；服务端按现价+费率精确计算股数
+        sizing = str(
+            payload.get("sizing") or payload.get("position") or payload.get("size") or ""
+        ).strip()
+        if sizing:
+            api = getattr(
+                stock,
+                "api_size_buy_for_caller" if action == "buy" else "api_size_sell_for_caller",
+                None,
+            )
+            if not callable(api):
+                return "股票插件版本过旧，没有仓位计算接口（需 ≥ 1.3.0）"
+            try:
+                ok, text = api(xuid=xuid, stock_name=symbol, sizing=sizing)
+            except Exception as e:
+                return f"交易执行失败: {e}"
+            return str(text or "")
+        raw_share = payload.get("shares", payload.get("share", payload.get("amount")))
+        if raw_share in (None, ""):
+            return "请提供股数"
+        price = payload.get("price")
+        api = getattr(
+            stock,
+            "api_buy_stock_for_caller" if action == "buy" else "api_sell_stock_for_caller",
+            None,
+        )
+        if not callable(api):
+            return "股票插件版本过旧，没有远程交易接口（需 ≥ 1.1.0）"
+        try:
+            ok, text = api(xuid=xuid, stock_name=symbol, share=raw_share, price=price)
+        except TypeError:
+            ok, text = api(xuid, symbol, raw_share, price)
+        except Exception as e:
+            return f"交易执行失败: {e}"
+        prefix = "买入" if action == "buy" else "卖出"
+        head = f"§a【{prefix}成功】§r" if ok else f"§c【{prefix}失败】§r"
+        return head + "\n" + str(text or "")
+
+    def _tool_stock_portfolio(self, payload: Dict[str, Any]) -> str:
+        xuid, err = self._resolve_caller_xuid_for_stock(payload)
+        if xuid is None:
+            return err
+        stock = self._get_stock_plugin()
+        if stock is None:
+            return "本服未安装股票插件 up_and_down"
+        api = getattr(stock, "api_get_portfolio_text", None)
+        if not callable(api):
+            return "股票插件版本过旧，没有持仓查询接口（需 ≥ 1.1.0）"
+        return str(api(xuid) or "（无持仓数据）")
+
+    def _tool_stock_trial_claim(self, payload: Dict[str, Any]) -> str:
+        xuid, err = self._resolve_caller_xuid_for_stock(payload)
+        if xuid is None:
+            return err
+        stock = self._get_stock_plugin()
+        if stock is None:
+            return "本服未安装股票插件 up_and_down"
+        open_api = getattr(stock, "api_open_account_for_caller", None)
+        if callable(open_api):
+            try:
+                ok, text = open_api(xuid)
+            except Exception as e:
+                return f"开户失败: {e}"
+            head = "§a【开户成功】§r" if ok else "§c【开户失败】§r"
+            return head + "\n" + str(text or "")
+        api = getattr(stock, "api_claim_trial_fund", None)
+        if not callable(api):
+            return "股票插件版本过旧，没有体验金接口（需 ≥ 1.2.0）"
+        try:
+            ok, text = api(xuid)
+        except Exception as e:
+            return f"领取失败: {e}"
+        head = "§a【领取成功】§r" if ok else "§c【领取失败】§r"
+        return head + "\n" + str(text or "")
+
+    def _tool_stock_balances(self, payload: Dict[str, Any]) -> str:
+        """管理员专用：查所有人的股票账户余额（真实/体验金）。"""
+        level = self._resolve_permission_level(payload=payload)
+        if level < AIPermissionLevel.ADMIN:
+            return "仅管理员可以查询所有人的股票账户余额；查自己的请说「我的股票账户」"
+        stock = self._get_stock_plugin()
+        if stock is None:
+            return "本服未安装股票插件 up_and_down"
+        api = getattr(stock, "api_get_all_balances", None)
+        if not callable(api):
+            return "股票插件版本过旧，没有批量余额接口（需 ≥ 1.3.0）"
+        rows = api() or []
+        if not rows:
+            return "还没有任何玩家开通股票账户"
+        core = self._get_arc_core_plugin()
+        resolver = getattr(core, "get_player_name_by_xuid", None) if core is not None else None
+        lines = ["§6股票账户余额榜（可转出 + 体验金）：§r"]
+        for i, row in enumerate(rows[:20], 1):
+            xuid = str(row.get("player_xuid") or "")
+            real = row.get("balance") or 0
+            trial = row.get("trial_balance") or 0
+            name = ""
+            if callable(resolver):
+                try:
+                    name = str(resolver(xuid, False) or "").strip()
+                except Exception:
+                    name = ""
+            if not name:
+                try:
+                    name = str(resolver(xuid) or "").strip() if callable(resolver) else ""
+                except Exception:
+                    pass
+            display = name or (xuid[:8] + "…")
+            lines.append(f"§e{i}.§r {display}：可转出 §e{real}§r ｜ 体验金 §d{trial}§r")
+        if len(rows) > 20:
+            lines.append(f"§7（共 {len(rows)} 个账户，仅显示前 20）§r")
+        return "\n".join(lines)
+
+    def _tool_stock_withdraw(self, payload: Dict[str, Any]) -> str:
+        xuid, err = self._resolve_caller_xuid_for_stock(payload)
+        if xuid is None:
+            return err
+        stock = self._get_stock_plugin()
+        if stock is None:
+            return "本服未安装股票插件 up_and_down"
+        amount = payload.get("amount")
+        if amount in (None, ""):
+            return "请提供转出金额"
+        api = getattr(stock, "api_withdraw_for_caller", None)
+        if not callable(api):
+            return "股票插件版本过旧，没有远程转出接口（需 ≥ 1.2.0）"
+        try:
+            ok, text = api(xuid=xuid, player_name=str(
+                payload.get("caller_player_name") or ""
+            ).strip(), amount=amount)
+        except TypeError:
+            ok, text = api(xuid, str(payload.get("caller_player_name") or "").strip(), amount)
+        except Exception as e:
+            return f"转出失败: {e}"
+        head = "§a【转出成功】§r" if ok else "§c【转出失败】§r"
+        return head + "\n" + str(text or "")
 
     def _tool_player_ip(self, payload: Dict[str, Any]) -> str:
         """Return an online player's connection IP for downstream tools."""

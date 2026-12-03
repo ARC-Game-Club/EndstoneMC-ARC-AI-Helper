@@ -257,13 +257,18 @@ class AstrBotHubChatClient:
         raw_args = data.get("args") if isinstance(data.get("args"), dict) else {}
         args = dict(raw_args)
         # Hub 侧认证的玩家名优先；禁止模型在 args 里伪造 caller / 权限。
+        # 注意：即使为空也必须无条件覆盖——否则未绑定用户时 args 里的伪造身份会存活。
         hub_player = (
             str(data.get("player_name") or "").strip()
             or str(data.get("caller_player_name") or "").strip()
-            or str(args.get("caller_player_name") or "").strip()
         )
-        if hub_player:
-            args["caller_player_name"] = hub_player
+        args["caller_player_name"] = hub_player
+        # 同理：顶层可信 caller_xuid 透传（args 里的伪造一律丢弃）。
+        hub_xuid = (
+            str(data.get("caller_xuid") or "").strip()
+            or str(data.get("player_xuid") or "").strip()
+        )
+        args["caller_xuid"] = hub_xuid
         args.pop("permission_level", None)
         args.pop("is_op", None)
         # Only top-level hub fields are trusted (set by AstrBot after QQ admin check).
