@@ -38,6 +38,7 @@ from .devotion_guards import (
 from .forbidden_items import forbidden_items_hint, is_forbidden_grant_item
 from .local_agent_tools import build_local_agent_tools, resolve_tool_action
 from . import mcp_registration
+from .server_identity import resolve_game_server_name as _resolve_game_server_name
 from .player_inventory import (
     assess_offering_sincerity,
     count_item,
@@ -177,11 +178,19 @@ class ARCAIHelperPlugin(Plugin):
         self._vp_missing_warned = False
 
         if not str(self.chat_config.get("server_name") or "").strip():
-            self.logger.warning(
-                "[ARC AI Helper] chat_config.json 未填写 server_name。"
-                "多开服时必须互不相同（建议与 QQ Sync 一致），"
-                f"当前身份：{self.get_game_server_name()}"
-            )
+            resolved_name, resolved_source = self.resolve_game_server_name()
+            if resolved_source == "fallback":
+                self.logger.warning(
+                    "[ARC AI Helper] 未能自动识别有效服务器名，已回退为 "
+                    f"{resolved_name}（Hub 身份：{resolved_name}#ai-helper）。"
+                    "建议在 server.properties 设置 server-name 或在 chat_config.json 填写 server_name。"
+                )
+            else:
+                self.logger.info(
+                    "[ARC AI Helper] chat_config.json 未手动指定 server_name，"
+                    f"已自动识别为「{resolved_name}」（来源：{resolved_source}），"
+                    f"Hub 身份：{resolved_name}#ai-helper"
+                )
 
         self._start_worker_if_needed()
         self.astrbot_client.start()
@@ -251,22 +260,16 @@ class ARCAIHelperPlugin(Plugin):
         except Exception:
             pass
 
+    def resolve_game_server_name(self) -> tuple[str, str]:
+        return _resolve_game_server_name(
+            self.chat_config,
+            server=getattr(self, "server", None),
+            config_folder=getattr(self, "config_folder", None) or getattr(self, "data_folder", None),
+        )
+
     def get_game_server_name(self) -> str:
-        cfg_name = str(self.chat_config.get("server_name") or "").strip()
-        if cfg_name:
-            return cfg_name
-        server = getattr(self, "server", None)
-        name = str(getattr(server, "name", "") or "").strip()
-        generic = {"", "mc", "dedicated server", "minecraft server"}
-        if name and name.lower() not in generic:
-            return name
-        try:
-            port = int(getattr(server, "port", 0) or 0)
-        except Exception:
-            port = 0
-        if port:
-            return f"mc-{port}"
-        return "mc"
+        name, _source = self.resolve_game_server_name()
+        return name
 
     @staticmethod
     def _player_xuid(player) -> str:
